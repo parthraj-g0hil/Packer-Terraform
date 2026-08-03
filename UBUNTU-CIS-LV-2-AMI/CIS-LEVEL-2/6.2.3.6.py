@@ -1,90 +1,69 @@
 #!/usr/bin/env python3
-"""
-Remediate CIS 6.2.3.6:
-Ensure use of privileged commands are collected.
-"""
-
-import sys
+"""CIS 6.2.3.6 — privileged commands (CIS findmnt-style partition walk)."""
 import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 RULES_FILE = Path("/etc/audit/rules.d/50-privileged.rules")
 
 
-def get_uid_min():
-    """Get UID_MIN from /etc/login.defs"""
-    try:
-        with open("/etc/login.defs") as f:
-            for line in f:
-                if line.strip().startswith("UID_MIN"):
-                    return line.split()[1]
-    except Exception:
-        return None
-    return None
+def uid_min():
+    with open("/etc/login.defs") as f:
+        for line in f:
+            m = re.match(r"^\s*UID_MIN\s+(\d+)", line)
+            if m:
+                return m.group(1)
+    raise SystemExit("UID_MIN not found")
 
 
-def get_partitions():
-    """Return list of partitions that are not mounted with noexec/nosuid."""
-    # Skip complex mount parsing for Packer-safe version
-    return ["/"]  # assume root partition for simplicity
-
-
-def find_privileged_binaries(partition):
-    """Find setuid/setgid binaries in a given partition."""
-    import subprocess
-
-    try:
-        result = subprocess.run(
-            ["find", partition, "-xdev", "-perm", "/6000", "-type", "f"],
-            capture_output=True,
-            text=True,
-        )
-        return result.stdout.splitlines()
-    except Exception:
-        return []
-
-
-def build_rules(binaries, uid_min):
-    """Build audit rules for privileged binaries."""
-    rules = []
-    for b in binaries:
-        rules.append(
-            f"-a always,exit -F path={b} -F perm=x -F auid>={uid_min} -F auid!=unset -k privileged"
-        )
-    return rules
+def partitions():
+    """Match CIS: local mounts without noexec/nosuid."""
+    # filesystems marked nodev in /proc/filesystems → build -t list for findmnt
+    r = subprocess.run(
+        [
+            "bash",
+            "-c",
+            r"""
+set -e
+NODEV=$(awk '/nodev/ { print $2 }' /proc/filesystems | paste -sd,)
+findmnt -n -l -k -it "$NODEV" 2>/dev/null | grep -Pv 'noexec|nosuid' | awk '{print $1}'
+""",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    mounts = [m for m in r.stdout.splitlines() if m.startswith("/")]
+    for p in ("/", "/usr", "/var", "/home", "/opt"):
+        if p not in mounts and Path(p).is_dir():
+            mounts.append(p)
+    return mounts
 
 
 def main():
-    if os.geteuid() != 0:
-        print("Failed: must be run as root")
-        sys.exit(1)
+    u = uid_min()
+    bins = set()
+    for mp in partitions():
+        r = subprocess.run(
+            ["find", mp, "-xdev", "-perm", "/6000", "-type", "f"],
+            capture_output=True,
+            text=True,
+        )
+        for line in r.stdout.splitlines():
+            if line:
+                bins.add(line)
 
-    uid_min = get_uid_min()
-    if not uid_min:
-        print("Failed: UID_MIN not found")
-        sys.exit(1)
-
-    partitions = get_partitions()
-    all_rules = []
-    for p in partitions:
-        bins = find_privileged_binaries(p)
-        if bins:
-            all_rules.extend(build_rules(bins, uid_min))
-
-    if not all_rules:
-        print("⚠️ No privileged binaries found; rule file will be empty")
-
-    try:
-        final_rules = sorted(set(all_rules))
-        with open(RULES_FILE, "w") as f:
-            f.write("\n".join(final_rules) + "\n")
-    except Exception as e:
-        print(f"Failed: could not write {RULES_FILE} ({e})")
-        sys.exit(1)
-
-    # Skip loading audit rules in Packer
-    print(f"✅ CIS 6.2.3.6 remediation done (rules written to {RULES_FILE})")
+    rules = sorted(
+        f"-a always,exit -F path={b} -F perm=x -F auid>={u} -F auid!=unset -k privileged"
+        for b in bins
+    )
+    RULES_FILE.write_text("\n".join(rules) + ("\n" if rules else ""))
+    RULES_FILE.chmod(0o640)
+    print(f"✅ CIS 6.2.3.6: {len(rules)} privileged command rules written")
 
 
 if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit(1)
     main()

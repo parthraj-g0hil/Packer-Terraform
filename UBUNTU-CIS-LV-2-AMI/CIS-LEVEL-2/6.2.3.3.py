@@ -1,61 +1,47 @@
 #!/usr/bin/env python3
+"""CIS 6.2.3.3 — audit sudo logfile (exact CIS style)."""
+import re
 import subprocess
 from pathlib import Path
-import sys
-import re
 
-def run_command(cmd, ignore_errors=True):
-    """Run a shell command silently, optionally ignoring errors."""
-    try:
-        subprocess.run(cmd, shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        if not ignore_errors:
-            raise
+RULES_FILE = Path("/etc/audit/rules.d/50-sudo.rules")
+
 
 def main():
-    AUDIT_RULE_FILE = Path("/etc/audit/rules.d/50-sudo.rules")
-    sudo_log_file = None
+    # Ensure sudo logfile exists and is configured
+    sudoers = Path("/etc/sudoers.d/01_base")
+    if not sudoers.exists() or "logfile" not in sudoers.read_text():
+        sudoers.write_text(
+            "Defaults logfile=/var/log/sudo.log\n"
+            "Defaults log_input,log_output\n"
+            "Defaults use_pty\n"
+            "Defaults env_reset, timestamp_timeout=15\n"
+        )
+        sudoers.chmod(0o440)
 
+    Path("/var/log/sudo.log").touch(exist_ok=True)
+    Path("/var/log/sudo.log").chmod(0o600)
+
+    log = "/var/log/sudo.log"
+    # Prefer parsing sudoers
     try:
-        # Step 1: Detect sudo log file from /etc/sudoers*
-        grep_cmd = "grep -r '^ *Defaults.*logfile' /etc/sudoers* 2>/dev/null"
-        result = subprocess.run(grep_cmd, shell=True, capture_output=True, text=True)
-        lines = result.stdout.strip().splitlines()
-
-        for line in lines:
-            match = re.search(r'logfile=([^\s,"]+)', line)
-            if match:
-                sudo_log_file = match.group(1)
+        out = subprocess.check_output(
+            "grep -rh 'logfile=' /etc/sudoers /etc/sudoers.d 2>/dev/null || true",
+            shell=True,
+            text=True,
+        )
+        for line in out.splitlines():
+            m = re.search(r"logfile=([^\s,]+)", line)
+            if m:
+                log = m.group(1).strip().strip('"')
                 break
+    except Exception:
+        pass
 
-        if sudo_log_file:
-            # Step 2: Add audit rule for sudo log file (avoid duplicates)
-            rule = f"-w {sudo_log_file} -p wa -k sudo_log_file"
-            AUDIT_RULE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    RULES_FILE.write_text(f"-w {log} -p wa -k sudo_log_file\n")
+    RULES_FILE.chmod(0o640)
+    print(f"✅ CIS 6.2.3.3 rule for {log}")
 
-            if AUDIT_RULE_FILE.exists():
-                with AUDIT_RULE_FILE.open("r") as f:
-                    existing = [l.strip() for l in f.readlines()]
-            else:
-                existing = []
-
-            if rule not in existing:
-                with AUDIT_RULE_FILE.open("a") as f:
-                    f.write(rule + "\n")
-                print(f"✅ Audit rule added for sudo log file: {sudo_log_file}")
-            else:
-                print(f"ℹ️ Audit rule already exists for sudo log file: {sudo_log_file}")
-        else:
-            print("⚠️ SUDO_LOG_FILE not configured. Skipping audit rule.")
-
-        # Step 3: Load audit rules (ignore errors for Packer)
-        run_command("augenrules --load")
-        print("✅ Audit rules applied (may require reboot to fully take effect).")
-        sys.exit(0)
-
-    except Exception as e:
-        print(f"⚠️ Remediation skipped: {e}")
-        sys.exit(0)
 
 if __name__ == "__main__":
     main()

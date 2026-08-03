@@ -41,8 +41,8 @@ if systemctl list-unit-files | grep -q "^ssh.service"; then
     sed -i "s|^Banner.*|Banner /etc/issue.net|" "$conf" || \
     echo "Banner /etc/issue.net" >> "$conf"
 
-  # Create /etc/issue.net with custom message
-  echo "Unauthorized access is prohibited." > /etc/issue.net
+  # /etc/issue.net is owned by the CIS banner step in Hardening-Ubuntu-2024.sh (1.6).
+  # Overwriting it here would discard the legal notice.
 
   systemctl restart ssh
 fi

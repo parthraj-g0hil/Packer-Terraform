@@ -1,61 +1,59 @@
 #!/usr/bin/env python3
+"""Final sysctl reinforcement — chrony owns time sync; log_martians on all ifaces."""
+import glob
 import subprocess
-from pathlib import Path
 import sys
+from pathlib import Path
 
-SYSCTL_FILE = Path("/etc/sysctl.d/99-netipv4_logmartians.conf")
-SERVICE = "systemd-timesyncd"
 
-def run_cmd(cmd, check=True, capture=False):
-    """Run shell command silently"""
-    try:
-        if capture:
-            return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
-        else:
-            subprocess.run(cmd, check=check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        if check:
-            sys.exit(1)
-        return None
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True)
 
-def apply_log_martians():
-    # Persist sysctl config
-    SYSCTL_FILE.write_text(
+
+def apply_martians():
+    run(["sysctl", "-w", "net.ipv4.conf.all.log_martians=1"])
+    run(["sysctl", "-w", "net.ipv4.conf.default.log_martians=1"])
+    for path in Path("/proc/sys/net/ipv4/conf").glob("*/log_martians"):
+        try:
+            path.write_text("1\n")
+        except OSError:
+            pass
+    run(["sysctl", "-w", "net.ipv4.route.flush=1"])
+
+
+def main():
+    # Ensure late drop-in exists (3.3.9.sh should have created it)
+    late = Path("/etc/sysctl.d/99-cis-log-martians.conf")
+    late.write_text(
         "net.ipv4.conf.all.log_martians = 1\n"
         "net.ipv4.conf.default.log_martians = 1\n"
     )
+    late.chmod(0o644)
 
-    # Runtime apply
-    run_cmd(["sysctl", "-w", "net.ipv4.conf.all.log_martians=1"])
-    run_cmd(["sysctl", "-w", "net.ipv4.conf.default.log_martians=1"])
+    cis = Path("/etc/sysctl.d/60-netipv4_sysctl.conf")
+    cis.write_text(
+        "net.ipv4.conf.all.log_martians = 1\n"
+        "net.ipv4.conf.default.log_martians = 1\n"
+    )
+    cis.chmod(0o644)
 
-    # Apply to all interfaces
-    try:
-        for iface in Path("/proc/sys/net/ipv4/conf/").iterdir():
-            run_cmd(["sysctl", "-w", f"net.ipv4.conf.{iface.name}.log_martians=1"], check=False)
-    except FileNotFoundError:
-        pass
+    run(["sysctl", "--system"])
+    apply_martians()
 
-    # Flush routing cache
-    run_cmd(["sysctl", "-w", "net.ipv4.route.flush=1"])
+    # Ensure oneshot is enabled
+    run(["systemctl", "enable", "--now", "cis-log-martians.service"])
 
-def ensure_timesyncd():
-    run_cmd(["systemctl", "enable", f"{SERVICE}.service"], check=False)
-    run_cmd(["systemctl", "start", f"{SERVICE}.service"], check=False)
+    run(["systemctl", "mask", "systemd-timesyncd.service"])
+    chrony = run(["systemctl", "is-active", "chrony.service"]).stdout.strip()
+    all_m = run(["sysctl", "-n", "net.ipv4.conf.all.log_martians"]).stdout.strip()
+    def_m = run(["sysctl", "-n", "net.ipv4.conf.default.log_martians"]).stdout.strip()
+    lo_m = run(["sysctl", "-n", "net.ipv4.conf.lo.log_martians"]).stdout.strip()
+    print(f"log_martians all={all_m} default={def_m} lo={lo_m} chrony={chrony}")
+    print(run(["bash", "-c", "sysctl -a 2>/dev/null | grep log_martians"]).stdout)
+    if all_m != "1" or def_m != "1":
+        print("⚠️ log_martians all/default not 1")
+        sys.exit(1)
 
-def main():
-    apply_log_martians()
-    ensure_timesyncd()
-
-    # Minimal final check
-    enabled = run_cmd(["systemctl", "is-enabled", f"{SERVICE}.service"], capture=True)
-    active = run_cmd(["systemctl", "is-active", f"{SERVICE}.service"], capture=True)
-    sync_status = run_cmd(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture=True)
-    martians_all = run_cmd(["sysctl", "-n", "net.ipv4.conf.all.log_martians"], capture=True)
-    martians_default = run_cmd(["sysctl", "-n", "net.ipv4.conf.default.log_martians"], capture=True)
-
-    print(f"log_martians all={martians_all}, default={martians_default}")
-    print(f"{SERVICE}: enabled={enabled}, active={active}, ntp_sync={sync_status}")
 
 if __name__ == "__main__":
     if not sys.platform.startswith("linux"):

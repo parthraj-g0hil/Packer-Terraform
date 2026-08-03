@@ -1,53 +1,22 @@
 #!/bin/bash
+# GRUB defaults only. CIS 1.4.1 (bootloader password) is handled later by CIS-LEVEL-1/1.4.1.sh
 set -euo pipefail
 
-echo "🔐 Securing GRUB with password (edit access only, no boot-time lock)"
-
-# Predefined GRUB credentials
-GRUB_USER="admin"
-GRUB_PASSWORD="EMI-linux09"
-
-# Generate PBKDF2 hash (non-interactive)
-GRUB_HASH=$(echo -e "${GRUB_PASSWORD}\n${GRUB_PASSWORD}" | grub-mkpasswd-pbkdf2 | grep "PBKDF2 hash" | awk '{print $NF}')
-echo "✅ Generated GRUB password hash."
-
-# Files
-CUSTOM_FILE="/etc/grub.d/40_custom"
-CUSTOM_BACKUP="${CUSTOM_FILE}.bak.$(date +%F-%T)"
+echo "Configuring GRUB defaults (password set later by CIS 1.4.1)..."
 DEFAULTS_FILE="/etc/default/grub"
-DEFAULTS_BACKUP="${DEFAULTS_FILE}.bak.$(date +%F-%T)"
 
-# Backup before changes
-cp "$CUSTOM_FILE" "$CUSTOM_BACKUP"
-echo "🧾 Backup of 40_custom saved: $CUSTOM_BACKUP"
-cp "$DEFAULTS_FILE" "$DEFAULTS_BACKUP"
-echo "🧾 Backup of grub defaults saved: $DEFAULTS_BACKUP"
-
-# Add GRUB superuser if not already present
-if ! grep -q "password_pbkdf2 $GRUB_USER" "$CUSTOM_FILE"; then
-    cat <<EOF >> "$CUSTOM_FILE"
-
-# GRUB password protection
-set superuser="$GRUB_USER"
-password_pbkdf2 $GRUB_USER $GRUB_HASH
-EOF
-    echo "✅ Added GRUB superuser configuration."
-else
-    echo "⚠️ GRUB superuser config already exists in $CUSTOM_FILE"
-fi
-
-# Ensure required GRUB options in defaults
 grep -q "^GRUB_TIMEOUT_STYLE=" "$DEFAULTS_FILE" \
   && sed -i "s/^GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=menu/" "$DEFAULTS_FILE" \
   || echo "GRUB_TIMEOUT_STYLE=menu" >> "$DEFAULTS_FILE"
 
-grep -q "^GRUB_ENABLE_CRYPTODISK=" "$DEFAULTS_FILE" \
-  && sed -i "s/^GRUB_ENABLE_CRYPTODISK=.*/GRUB_ENABLE_CRYPTODISK=y/" "$DEFAULTS_FILE" \
-  || echo "GRUB_ENABLE_CRYPTODISK=y" >> "$DEFAULTS_FILE"
+# Ensure AppArmor enabled at boot (CIS 1.3.1.2 companion)
+if grep -q '^GRUB_CMDLINE_LINUX=' "$DEFAULTS_FILE"; then
+  if ! grep -q 'apparmor=1' "$DEFAULTS_FILE"; then
+    sed -i 's/^GRUB_CMDLINE_LINUX="/GRUB_CMDLINE_LINUX="apparmor=1 security=apparmor /' "$DEFAULTS_FILE"
+  fi
+else
+  echo 'GRUB_CMDLINE_LINUX="apparmor=1 security=apparmor"' >> "$DEFAULTS_FILE"
+fi
 
-# Apply changes
-echo "🔁 Updating GRUB configuration..."
 update-grub
-
-echo "✅ GRUB password protection enabled for user '$GRUB_USER'."
-echo "🚀 Normal boots won't ask for a password, but editing boot entries or GRUB CLI will."
+echo "✅ GRUB defaults updated"

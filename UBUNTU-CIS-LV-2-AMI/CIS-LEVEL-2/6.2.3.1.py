@@ -1,55 +1,29 @@
 #!/usr/bin/env python3
-import subprocess
+"""CIS 6.2.3.1 — sudoers scope watches (exact CIS text)."""
 from pathlib import Path
-import sys
-import os
 
-RULES_FILE = "/etc/audit/rules.d/50-scope.rules"
-AUDIT_RULES = [
-    "-w /etc/sudoers -p wa -k scope",
-    "-w /etc/sudoers.d -p wa -k scope"
-]
+# Own file — do not share with Hardening's bulk dump
+RULES_FILE = Path("/etc/audit/rules.d/50-scope.rules")
+CONTENT = """-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d -p wa -k scope
+"""
 
-def run_command(cmd, ignore_errors=True):
-    """Run a shell command silently, optionally ignoring errors."""
-    try:
-        subprocess.run(cmd, shell=True, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        if not ignore_errors:
-            raise
-
-def rule_exists_in_file(rule, file_path):
-    if not Path(file_path).exists():
-        return False
-    with open(file_path, "r") as f:
-        return any(rule.strip() == line.strip() for line in f.readlines())
-
-def apply_audit_rule(rule):
-    # Ensure directory exists
-    os.makedirs(Path(RULES_FILE).parent, exist_ok=True)
-
-    # Add to file if not present
-    if not rule_exists_in_file(rule, RULES_FILE):
-        with open(RULES_FILE, "a") as f:
-            f.write(rule + "\n")
-
-    # Try applying live rule, ignore errors to prevent build failure
-    run_command("auditctl " + rule)
-
-def load_augenrules():
-    run_command("augenrules --load")  # ignore errors
-    return True
 
 def main():
-    try:
-        for rule in AUDIT_RULES:
-            apply_audit_rule(rule)
+    # Move bloated Hardening dump aside so this control owns 50-scope.rules
+    legacy = Path("/etc/audit/rules.d/40-hardening-bulk.rules")
+    if RULES_FILE.exists():
+        text = RULES_FILE.read_text()
+        if "specialfiles" in text or "unauthedfileacess" in text or len(text.splitlines()) > 10:
+            if not legacy.exists():
+                RULES_FILE.replace(legacy)
+            else:
+                RULES_FILE.unlink()
 
-        load_augenrules()
-        print("✅ CIS 6.2.3.1 remediation applied (errors ignored). Reboot may be required to fully apply rules.")
+    RULES_FILE.write_text(CONTENT)
+    RULES_FILE.chmod(0o640)
+    print(f"✅ CIS 6.2.3.1 exact rules written to {RULES_FILE}")
 
-    except Exception as e:
-        print(f"⚠️ CIS 6.2.3.1 remediation encountered an issue: {e}")
 
 if __name__ == "__main__":
     main()

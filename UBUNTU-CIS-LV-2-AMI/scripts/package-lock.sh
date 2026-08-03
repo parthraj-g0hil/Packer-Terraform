@@ -7,7 +7,7 @@ crucial_packages=(
   "apache2"
   "nginx"
   "mysql-server"
-  "ufw"
+  # Do NOT hold ufw — Inspector 4.2.1 expects dpkg status "ii" (install ok), not "hi" (hold)
   "python3"
   "docker.io"
 )

@@ -1,48 +1,41 @@
 #!/bin/bash
+# Use Amazon Time Sync via chrony (recommended on AWS).
+# 2.3.2.2: mask timesyncd (OR path when another daemon is used)
+# 2.3.3.1: chrony configured with authorized timeserver
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
 
-# Script to remediate CIS 2.3.2.2: Ensure systemd-timesyncd is enabled and running
-# Addresses issue where systemd-timesyncd is inactive on server startup
-# Assumes Debian/Ubuntu-based system (uses apt-get); modify for other distros if needed
+echo "Configuring chrony as the sole time synchronization daemon..."
 
-set -e  # Exit on any error
+systemctl stop systemd-timesyncd.service 2>/dev/null || true
+systemctl disable systemd-timesyncd.service 2>/dev/null || true
+systemctl mask systemd-timesyncd.service 2>/dev/null || true
 
-# Update package list
-#apt-get update -y
+apt-get update -y
+apt-get install -y chrony
 
-# Install systemd-timesyncd if not already installed
-if ! dpkg -l | grep -q '^ii\s*systemd-timesyncd'; then
-    echo "Installing systemd-timesyncd..."
-    apt-get install -y systemd-timesyncd
-fi
-
-# Remove conflicting time sync services like chrony to prevent conflicts
-if dpkg -l | grep -q '^ii\s*chrony'; then
-    echo "Removing conflicting chrony service..."
-    apt-get remove -y --purge chrony
-fi
-
-# Configure timesyncd.conf with AWS-recommended NTP servers
-echo "Configuring /etc/systemd/timesyncd.conf with AWS NTP servers..."
-cat << EOF > /etc/systemd/timesyncd.conf
-[Time]
-NTP=169.254.169.123
-FallbackNTP=0.amazon.pool.ntp.org 1.amazon.pool.ntp.org 2.amazon.pool.ntp.org 3.amazon.pool.ntp.org
+mkdir -p /etc/chrony/sources.d
+cat > /etc/chrony/sources.d/60-sources.sources <<'EOF'
+# CIS 2.3.3.1 — authorized timeserver (AWS Amazon Time Sync)
+server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4
 EOF
 
-# Unmask the systemd-timesyncd service
-echo "Unmasking systemd-timesyncd.service..."
-systemctl unmask systemd-timesyncd.service
+if [ -f /etc/chrony/chrony.conf ]; then
+  if ! grep -qE '^\s*sourcedir\s+/etc/chrony/sources\.d' /etc/chrony/chrony.conf; then
+    echo 'sourcedir /etc/chrony/sources.d' >> /etc/chrony/chrony.conf
+  fi
+  if ! grep -qE '^\s*(server|pool)\s+169\.254\.169\.123' /etc/chrony/chrony.conf \
+     && ! grep -qE '^\s*(server|pool)\s+169\.254\.169\.123' /etc/chrony/sources.d/* 2>/dev/null; then
+    echo 'server 169.254.169.123 prefer iburst' >> /etc/chrony/chrony.conf
+  fi
+fi
 
-# Reload systemd daemon to apply changes
-echo "Reloading systemd daemon..."
-systemctl daemon-reload
+systemctl enable chrony.service
+systemctl restart chrony.service
+systemctl is-active --quiet chrony.service
 
-# Enable and start systemd-timesyncd (enable ensures it starts on boot)
-echo "Enabling and starting systemd-timesyncd.service..."
-systemctl enable --now systemd-timesyncd.service
+systemctl is-enabled systemd-timesyncd.service 2>/dev/null | grep -qi masked \
+  || systemctl mask systemd-timesyncd.service
 
-# Verify the service is active and running
-echo "Checking systemd-timesyncd status..."
-systemctl status systemd-timesyncd.service --no-pager
-
-echo "Remediation complete: systemd-timesyncd is configured, enabled, and running."
+chronyc sources -v || true
+echo "✅ chrony active with 169.254.169.123; systemd-timesyncd masked"

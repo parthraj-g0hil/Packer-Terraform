@@ -36,20 +36,33 @@ ufw default deny incoming >/dev/null 2>&1
 ufw default deny outgoing >/dev/null 2>&1
 ufw default deny routed >/dev/null 2>&1
 
+# CIS 4.2.4 — loopback (must be after reset; earlier hardening rules are wiped)
+echo "[*] Configuring UFW loopback traffic (CIS 4.2.4)..."
+ufw allow in on lo >/dev/null 2>&1
+ufw allow out on lo >/dev/null 2>&1
+ufw deny in from 127.0.0.0/8 >/dev/null 2>&1
+ufw deny in from ::1 >/dev/null 2>&1
+
 # Allow essential outbound ports (CIS 4.2.6)
+# DNS must include UDP — otherwise SSM/apt/chrony break under default deny outgoing
 ESSENTIAL_OUT=(
     "22/tcp"   # SSH
-    "53/tcp"   # DNS
+    "53/tcp"   # DNS TCP
+    "53/udp"   # DNS UDP (required)
     "80/tcp"   # HTTP
-    "443/tcp"  # HTTPS
+    "443/tcp"  # HTTPS / SSM API
     "853/tcp"  # DNS over TLS
+    "123/udp"  # NTP (chrony / Amazon Time Sync)
 )
 for port in "${ESSENTIAL_OUT[@]}"; do
-    if ! ufw status | grep -qE "^${port}[[:space:]]+ALLOW OUT"; then
-        echo "[*] Allowing outbound ${port}..."
-        ufw allow out "$port" >/dev/null 2>&1
-    fi
+    echo "[*] Allowing outbound ${port}..."
+    ufw allow out "$port" >/dev/null 2>&1 || true
 done
+
+# AWS link-local (IMDS + Amazon Time Sync) — required for SSM IAM role credentials
+echo "[*] Allowing outbound to AWS link-local (IMDS / time)..."
+ufw allow out to 169.254.169.254 comment 'AWS IMDS' >/dev/null 2>&1 || true
+ufw allow out to 169.254.0.0/16 comment 'AWS link-local' >/dev/null 2>&1 || true
 
 # Allow essential inbound ports (CIS 4.2.3, 4.2.6)
 if ! ufw status | grep -qE "^22/tcp[[:space:]]+ALLOW IN"; then

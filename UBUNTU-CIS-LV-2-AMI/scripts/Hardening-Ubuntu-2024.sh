@@ -38,7 +38,14 @@ run_command() {
 
 # ===============[ SECTION 1: Initial Setup ]===============
 start_section "1.1"
-run_command "apt purge -y cramfs freevxfs hfs hfsplus overlayfs squashfs udf jffs2 usb-storage" "1.1.1 Remove unnecessary filesystems"
+# These are kernel modules, not packages, so they must be blacklisted rather than purged.
+# squashfs and overlayfs are deliberately excluded: removing squashfs breaks snapd
+# (amazon-ssm-agent ships as a snap) and overlayfs is required by Docker.
+FS_MODULES=(cramfs freevxfs hfs hfsplus jffs2 udf usb-storage)
+for mod in "${FS_MODULES[@]}"; do
+    run_command "echo -e 'install $mod /bin/false\nblacklist $mod' > /etc/modprobe.d/cis-$mod.conf" "1.1.1 Blacklist filesystem module $mod"
+    run_command "modprobe -r $mod 2>/dev/null || true" "1.1.1 Unload filesystem module $mod"
+done
 run_command "systemctl mask autofs" "1.1.2 Disable autofs service"
 
 start_section "1.2"
@@ -47,13 +54,10 @@ run_command "chown root:root /boot/grub/grub.cfg" "1.2.2 Set grub.cfg ownership"
 run_command "chmod og-rwx /boot/grub/grub.cfg" "1.2.3 Set grub.cfg permissions"
 
 start_section "1.3"
-run_command "apt install -y apparmor-utils apparmor-profiles apparmor-profiles-extra" "1.3.1 Install AppArmor"
-run_command "echo "Enabling in Enforce all AppArmor profiles"" "1.3.2 Set AppArmor profiles to complain mode"
-for profile in /etc/apparmor.d/*; do
-  if grep -q '^profile ' "$profile"; then
-    aa-complain "$profile"
-  fi
-done
+run_command "apt install -y apparmor-utils apparmor-profiles" "1.3.1 Install AppArmor"
+run_command "apt purge -y apparmor-profiles-extra || true" "1.3.1 Remove desktop AppArmor profiles"
+# One aa-enforce call for every profile: invoking it per-file re-parses the whole tree each time.
+run_command "find /etc/apparmor.d -maxdepth 1 -type f -exec aa-enforce {} + >/dev/null 2>&1 || true" "1.3.2 Set AppArmor profiles to enforce mode"
 run_command 'echo "kernel.randomize_va_space = 2" > /etc/sysctl.d/60-aslr.conf' "1.3.3 Enable ASLR"
 run_command 'echo "kernel.yama.ptrace_scope = 1" > /etc/sysctl.d/60-yama.conf' "1.3.4 Restrict ptrace"
 run_command "sysctl --system" "1.3.5 Apply kernel settings"
@@ -128,12 +132,11 @@ for service in "${services[@]}"; do
 done
 
 start_section "2.4"
-run_command "apt purge -y chrony" "2.4.1 Remove Chrony"
-run_command "grep -q '^\[Time\]' /etc/systemd/timesyncd.conf || echo '[Time]' >> /etc/systemd/timesyncd.conf" "2.4.2 Configure timesyncd"
-run_command "sed -i '/^\[Time\]/a NTP=time-a-wwv.nist.gov time-d-wwv.nist.gov' /etc/systemd/timesyncd.conf" "2.4.3 Set NTP servers"
-run_command "sed -i '/^\[Time\]/a FallbackNTP=time-b-wwv.nist.gov time-c-wwv.nist.gov' /etc/systemd/timesyncd.conf" "2.4.4 Set fallback NTP"
-run_command "systemctl restart systemd-timesyncd" "2.4.5 Restart timesync"
-run_command "systemctl enable systemd-timesyncd" "2.4.6 Enable timesync"
+# CIS time sync: use chrony (configured later by CIS-LEVEL-1/2.3.2.1-2.sh).
+# Do NOT enable timesyncd here — that fights chrony and fails both 2.3.2.2 and 2.3.3.1.
+run_command "systemctl stop systemd-timesyncd.service || true" "2.4.1 Stop timesyncd"
+run_command "systemctl disable systemd-timesyncd.service || true" "2.4.2 Disable timesyncd"
+run_command "systemctl mask systemd-timesyncd.service || true" "2.4.3 Mask timesyncd (chrony owns NTP)"
 
 start_section "2.5"
 run_command "chown root:root /etc/crontab /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /etc/cron.d" "2.5.1 Set cron ownership"
@@ -262,18 +265,16 @@ run_command 'apt install -y auditd audispd-plugins' "6.1.1 Install auditd"
 run_command 'systemctl --now enable auditd' "6.1.1 Enable auditd service"
 
 RULES=$(cat << 'EOF'
--D
--b 8192
--f 1
 -w /var/log/audit/ -k auditlog
 -w /etc/audit/ -p wa -k auditconfig
 -w /etc/libaudit.conf -p wa -k auditconfig
 -w /etc/audisp/ -p wa -k audispconfig
 -w /sbin/auditctl -p x -k audittools
 -w /sbin/auditd -p x -k audittools
--a exit,always -F arch=b32 -S mknod -S mknodat -k specialfiles
--a exit,always -F arch=b64 -S mknod -S mknodat -k specialfiles
--a exit,always -F arch=b32 -S mount -S umount -S umount2 -k mount
+# mknod is not a valid syscall name on aarch64 (breaks augenrules --load)
+-a exit,always -F arch=b32 -S mknodat -k specialfiles
+-a exit,always -F arch=b64 -S mknodat -k specialfiles
+-a exit,always -F arch=b32 -S mount -S umount2 -k mount
 -a exit,always -F arch=b64 -S mount -S umount2 -k mount
 -a exit,always -F arch=b32 -S adjtimex -S settimeofday -S clock_settime -k time
 -a exit,always -F arch=b64 -S adjtimex -S settimeofday -S clock_settime -k time
@@ -360,7 +361,72 @@ RULES=$(cat << 'EOF'
 -w /etc/apparmor.d/ -p wa -k MAC-policy
 EOF
 )
-run_command "echo '$RULES' > /etc/audit/rules.d/50-scope.rules" "6.1.2 Configure audit rules"
+# -D/-b/-f must live in the file augenrules concatenates FIRST. In 50-scope.rules
+# the -D wiped every rule emitted by lower-sorting 50-*.rules files.
+cat > /etc/audit/rules.d/10-base-config.rules <<'EOF'
+-D
+-b 8192
+-f 1
+EOF
+chmod 640 /etc/audit/rules.d/10-base-config.rules
+log_success "6.1.2 Audit base config written to 10-base-config.rules"
+
+# One rejected rule makes `augenrules --load` fail for the whole ruleset, which
+# breaks every later CIS script. Two causes are filtered here:
+#   - watches on paths that do not exist on this release
+#   - syscalls absent from this architecture (aarch64 has no open/mknod/rename/
+#     unlink/chmod/chown, only the *at variants) and 32-bit rules on arm64
+# Keep Hardening's bulk dump OUT of 50-scope.rules — CIS 6.2.3.1 owns that file.
+HARDENING_RULES=/etc/audit/rules.d/40-hardening-bulk.rules
+IS_ARM64=0
+[ "$(uname -m)" = "aarch64" ] && IS_ARM64=1
+
+syscalls_available() {
+    local list="$1" s
+    for s in $(tr ',' ' ' <<< "$list"); do
+        [ -z "$s" ] && continue
+        ausyscall "$s" >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
+: > "$HARDENING_RULES"
+skipped=0
+while IFS= read -r rule; do
+    [ -z "$rule" ] && continue
+
+    if [[ "$rule" == -w* ]]; then
+        target=$(awk '{print $2}' <<< "$rule")
+        if [ ! -e "$target" ]; then
+            skipped=$((skipped + 1))
+            continue
+        fi
+    fi
+
+    if [ "$IS_ARM64" -eq 1 ] && [[ "$rule" == *"arch=b32"* ]]; then
+        skipped=$((skipped + 1))
+        continue
+    fi
+
+    # aarch64: these legacy syscall names abort augenrules for the whole file
+    if [ "$IS_ARM64" -eq 1 ] && [[ "$rule" =~ -S[[:space:]]+(mknod|open|chmod|chown|unlink|rename|rmdir|symlink|link|creat)([[:space:],]|$) ]]; then
+        skipped=$((skipped + 1))
+        continue
+    fi
+
+    syscall_list=$(awk '{for (i = 1; i <= NF; i++) if ($i == "-S") printf "%s,", $(i+1)}' <<< "$rule")
+    if [ -n "$syscall_list" ] && ! syscalls_available "$syscall_list"; then
+        skipped=$((skipped + 1))
+        continue
+    fi
+
+    printf '%s\n' "$rule" >> "$HARDENING_RULES"
+done <<< "$RULES"
+
+chmod 640 "$HARDENING_RULES"
+# Ensure CIS 6.2.3.1 file is not polluted by Hardening
+rm -f /etc/audit/rules.d/50-scope.rules
+log_success "6.1.2 Hardening audit rules → 40-hardening-bulk.rules ($skipped unsupported skipped)"
 # 6.1.3 - Configure auditd storage
 run_command 'echo "max_log_file = 50" >> /etc/audit/auditd.conf' "6.1.3 Set max audit log size (50MB)"
 run_command 'echo "max_log_file_action = rotate" >> /etc/audit/auditd.conf' "6.1.3 Configure log rotation"

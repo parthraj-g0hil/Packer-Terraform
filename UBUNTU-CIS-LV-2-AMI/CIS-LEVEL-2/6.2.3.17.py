@@ -61,12 +61,12 @@ def load_audit_rules():
     # Ensure auditd is running
     run_command("systemctl start auditd", ignore_errors=True)
 
-    try:
-        run_command("augenrules --load")
+    # augenrules loads the entire rules.d set, so an unrelated bad rule must not
+    # fail this control. Rules on disk still apply at boot.
+    if run_command("augenrules --load", ignore_errors=True) is None:
         print("✅ Audit rules loaded successfully")
-    except subprocess.CalledProcessError as e:
-        print(f"❌ Failed to load audit rules: {e}")
-        sys.exit(1)
+    else:
+        print("⚠️ Audit rules written but not live yet — reboot required")
 
     # Optional: check auditctl status
     result = subprocess.run("auditctl -s", shell=True, capture_output=True, text=True)

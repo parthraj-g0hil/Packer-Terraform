@@ -1,63 +1,43 @@
 #!/bin/bash
-
-# Script to remediate CIS 6.3.1: Ensure AIDE is installed and initialized
-# Handles non-interactive installation to avoid postfix prompts
-# Suppresses output to /dev/null for clean Packer build logs
-
-set -e  # Exit on any error
-
-# Set non-interactive frontend for debconf to prevent prompts
+# CIS 6.3.1 — Ensure AIDE is installed and initialized
+set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-# Preconfigure postfix to avoid interactive dialog (choose 'No configuration')
-echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections >/dev/null 2>&1
+echo "postfix postfix/main_mailer_type select No configuration" | debconf-set-selections
 
-# Update package list
-apt-get update -y >/dev/null 2>&1
+apt-get update -y
+apt-get install -y --no-install-recommends aide aide-common
 
-# Install AIDE and aide-common without triggering interactive prompts
-apt-get install -y --no-install-recommends aide aide-common >/dev/null 2>&1
+mkdir -p /var/lib/aide /var/log/aide
+chmod 700 /var/lib/aide
+chmod 755 /var/log/aide
 
-# Create a basic AIDE configuration if not already present
+# Use distro config; do not overwrite with a broken custom one
 if [ ! -f /etc/aide/aide.conf ]; then
-    cat << EOF > /etc/aide/aide.conf
-# AIDE configuration for basic filesystem monitoring
-@@define DBDIR /var/lib/aide
-@@define LOGDIR /var/log/aide
-database=file:@@{DBDIR}/aide.db
-database_out=file:@@{DBDIR}/aide.db.new
-gzip_dbout=yes
-verbose=5
-report_url=file:@@{LOGDIR}/aide.log
-report_url=stdout
-
-# Directories to monitor (basic critical system paths)
-/bin    Perm+Inode+Sha512
-/boot   Perm+Inode+Sha512
-/etc    Perm+Inode+Sha512
-/lib    Perm+Inode+Sha512
-/sbin   Perm+Inode+Sha512
-/usr    Perm+Inode+Sha512
-/var    Perm+Inode+Sha512
-!/var/log/.*
-!/var/run/.*
-!/var/lib/aide/.*
-
-# Example rule definitions
-Perm = p+u+g+acl+selinux+xattrs
-Inode = i+n
-Sha512 = sha512
-EOF
+  echo "❌ /etc/aide/aide.conf missing after package install"
+  exit 1
 fi
 
-# Set permissions on AIDE configuration
-chmod 644 /etc/aide/aide.conf >/dev/null 2>&1
+echo "Initializing AIDE database (may take several minutes)..."
+# aideinit may return non-zero on warnings; still produce the DB
+aideinit --yes --force || true
 
-# Initialize AIDE database
-aideinit --force >/dev/null 2>&1
+if [ -f /var/lib/aide/aide.db.new ]; then
+  mv -f /var/lib/aide/aide.db.new /var/lib/aide/aide.db
+elif [ -f /var/lib/aide/aide.db ]; then
+  echo "ℹ️ aide.db already present"
+else
+  # Fallback direct init
+  aide --init || true
+  if [ -f /var/lib/aide/aide.db.new ]; then
+    mv -f /var/lib/aide/aide.db.new /var/lib/aide/aide.db
+  fi
+fi
 
-# Move the initialized database to the correct location
-mv -f /var/lib/aide/aide.db.new /var/lib/aide/aide.db >/dev/null 2>&1
+if [ ! -f /var/lib/aide/aide.db ]; then
+  echo "❌ AIDE database was not created"
+  exit 1
+fi
 
-# Verify AIDE database with explicit config file
-aide --config /etc/aide/aide.conf --check >/dev/null 2>&1
+dpkg -l aide | grep -q '^ii'
+echo "✅ CIS 6.3.1: AIDE installed and database initialized"

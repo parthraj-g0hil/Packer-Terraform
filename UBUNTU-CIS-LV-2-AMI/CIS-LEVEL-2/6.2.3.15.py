@@ -31,17 +31,22 @@ def main():
         print("Failed: UID_MIN not found")
         sys.exit(1)
 
-    rule = f"-a always,exit -F path={CMD_PATH} -F perm=x -F auid>={uid_min} -F auid!=unset -k perm_chng\n"
+    rule = f"-a always,exit -F path={CMD_PATH} -F perm=x -F auid>={uid_min} -F auid!=unset -k perm_chng"
 
     try:
-        with open(RULES_FILE, "w") as f:
-            f.write(rule)
+        RULES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        existing = []
+        if RULES_FILE.exists():
+            existing = [line.strip() for line in RULES_FILE.read_text().splitlines() if line.strip()]
+        if rule not in existing:
+            existing.append(rule)
+            RULES_FILE.write_text("\n".join(existing) + "\n")
+            print(f"✅ CIS 6.2.3.15 remediation done (rule added to {RULES_FILE})")
+        else:
+            print(f"ℹ️ CIS 6.2.3.15 rule already present in {RULES_FILE}")
     except Exception as e:
         print(f"Failed: Could not write rules file ({e})")
         sys.exit(1)
-
-    # Skip loading/verification for Packer
-    print(f"✅ CIS 6.2.3.15 remediation done (rule written to {RULES_FILE})")
 
 if __name__ == "__main__":
     main()

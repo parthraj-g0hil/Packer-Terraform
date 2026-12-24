@@ -9,14 +9,6 @@ packer {
 }
 ################################################################
 
-variable "ubuntu_sudo_password" {
-  type        = string
-  # Must NOT contain the substring "ubuntu" (pam_pwquality rejects it)
-  default     = "CisBreakGlass-2026!xK9"
-  description = "Password for ubuntu sudo after CIS 5.2.4 (NOPASSWD removed). Rotate after launch."
-  sensitive   = true
-}
-
 source "amazon-ebs" "ubuntu" {
   ami_name      = "Ubuntu-cis-lv2-${formatdate("YYYY-MM-DD-hhmm", timestamp())}"
   instance_type = "t4g.medium"
@@ -295,13 +287,10 @@ build {
     ]
   }
 
-  # CIS 5.2.4 MUST be last — after this, packer sudo provisioners cannot run
+  # Last: restore passwordless sudo for ubuntu and lock the account password
   provisioner "shell" {
     execute_command = "sudo -E bash '{{ .Path }}'"
-    environment_vars = [
-      "UBUNTU_SUDO_PASSWORD=${var.ubuntu_sudo_password}",
-    ]
-    scripts = ["scripts/remove-nopasswd.sh"]
+    scripts = ["scripts/enable-nopasswd.sh"]
   }
 }
 
